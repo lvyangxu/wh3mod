@@ -1,0 +1,13 @@
+# --- Development scratch & extracted game content ---
+# tools/ 里除了 Python 辅助脚本，其余（解包出来的 Lua、备份 pack）都不入库。
+tools/*
+!tools/*.py
+
+# Python caches
+__pycache__/
+*.pyc
+
+# OS / editor cruft
+Thumbs.db
+desktop.ini
+.DS_Store
