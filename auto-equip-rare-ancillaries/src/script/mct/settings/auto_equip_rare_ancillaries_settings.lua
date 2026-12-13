@@ -29,7 +29,7 @@ local mod = mct:register_mod("auto_equip_rare_ancillaries");
 -- 不调用 set_author()：MCT 只有在 author 非空时才会创建 "Created by:" 行，
 -- 这样配置页只显示 Mod 名字。
 mod:set_title("一键装备蓝色装备");
-mod:set_description("默认在每个自己回合开始时，自动把所有空闲的蓝色（稀有）装备分配给已拥有「长生久视」的事务官。也可以在 MCT 中开启「显示按钮」，在角色详情面板手动点一次。远程类装备不会给近战事务官。");
+mod:set_description("默认在每个自己回合开始时，自动把所有空闲的蓝色（稀有）装备分配给已拥有「长生久视」的事务官。也可以在 MCT 中开启「显示按钮」，在角色详情面板手动点一次。远程类装备不会给近战事务官。同名装备也会处理：先把这个装备的所有副本从派系里删掉，再原样装回给原来的角色，然后把空闲的副本分出去。");
 
 local show_button = mod:add_new_option("equip_rare_enabled", "checkbox");
 show_button:set_default_value(false);

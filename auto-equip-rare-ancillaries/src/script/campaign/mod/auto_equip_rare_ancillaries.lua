@@ -1,6 +1,6 @@
 --====================================================================--
 --  Auto Equip Rare Ancillaries
---  (AutoEquipRareAncillaries v1.13.0)
+--  (AutoEquipRareAncillaries v1.61.0)
 --====================================================================--
 --  Standalone mod.  It used to live inside "AutoSkillPointsForAgents"; the
 --  two are now completely independent packs and either one can be enabled
@@ -52,14 +52,22 @@
 --
 --  How the item is handed over
 --  ---------------------------
---  cm:force_add_ancillary(character, key, true, false), the vanilla reward
---  path of wh_campaign_setup.lua:2068-2072.  It is issued on the campaign
---  tick (never inside the UI click callback) and one item at a time.
+--  The script API cannot move one single copy of a key: force_add_ancillary
+--  always creates a new instance and force_remove_ancillary_from_faction
+--  removes every copy, the worn ones included.  So keys nobody wears go
+--  through the remove -> add -> refill chain of v1.27 - v1.56.1, and a key
+--  somebody wears is rebuilt: purge the faction, hand the worn copies back to
+--  the characters that wore them, give the idle copies to the new targets,
+--  and put whatever is left back into the pool.  Every step is one cm:
+--  command in its own one-shot cm:callback(), 0.5s after the previous one.
 --
 --  v1.2.x also called cm:force_remove_ancillary_from_faction() first and
 --  died inside it; v1.2.3 - v1.3.1 tried CcoCampaignAncillary.
 --  EquipToCharacter() instead, which either did nothing or answered
---  "AncillaryList.Size = nil".  Both routes are gone.
+--  "AncillaryList.Size = nil".  Both routes are gone.  The same command was
+--  tried again on the real per-instance context in v1.37 / v1.38 and on the
+--  pool entry in v1.54: it runs, but nothing happens (the engine checks it
+--  as a queued command, CCQ_EQUIP_ANCILLARY_FROM_POOL).
 --
 --  Diagnostics
 --  -----------
@@ -82,10 +90,11 @@
 --  auto_equip_rare_ancillaries() - both must stay all lower case.
 --====================================================================--
 
-local AERA_VERSION    = "1.56.1";
--- The remove command takes every copy of a key, so a duplicate key is moved
--- as "remove all, equip one, put the other copies back".  Refuse very large
--- stacks: the caller would have to re-add too many copies in one tick.
+local AERA_VERSION    = "1.61.0";
+-- The purge takes every copy of a key, so a key is rebuilt as "purge, hand
+-- the worn copies back, give the idle copies away, put the rest back".
+-- Refuse very large stacks: the caller would have to re-add too many copies
+-- in one tick.
 local AERA_MAX_DUPLICATES = 10;
 local AERA_LOG_PREFIX = "[auto_equip_rare_ancillaries] ";
 
@@ -956,6 +965,13 @@ local function aera_collect_idle(faction)
 				owned_keys = owned_keys + 1;
 
 				local worn = 0;
+				-- v1.57.0: the rebuild has to hand every worn copy back after
+				-- the purge, so the wearers are remembered by cqi and by the
+				-- character interface the scan already holds.  A wearer whose
+				-- cqi cannot be read makes the key unrebuildable.
+				local wearers = {};
+				local wearers_complete = true;
+
 				for j = 1, #characters do
 					local ok_has, has = pcall(function()
 						return characters[j]:has_ancillary(key);
@@ -963,6 +979,19 @@ local function aera_collect_idle(faction)
 
 					if ok_has and has == true then
 						worn = worn + 1;
+
+						local ok_cqi, cqi = pcall(function()
+							return characters[j]:command_queue_index();
+						end);
+
+						if ok_cqi and cqi ~= nil then
+							wearers[#wearers + 1] = {
+								cqi       = cqi,
+								character = characters[j],
+							};
+						else
+							wearers_complete = false;
+						end;
 					end;
 				end;
 
@@ -987,6 +1016,8 @@ local function aera_collect_idle(faction)
 						owned    = owned,
 						worn     = worn,
 						idle     = idle,
+						wearers  = wearers,
+						wearers_complete = wearers_complete,
 					};
 				end;
 			end;
@@ -1772,36 +1803,53 @@ local function aera_run(force, silent)
 end;
 
 ----------------------------------------------------------------------
--- v1.28.0-test: working remove-then-add path
+-- v1.60.0: the v1.56.1 executor, plus a rebuild path for keys with a worn copy
 ----------------------------------------------------------------------
--- The v1.27 experiment proved on this build that:
---   * cm:force_remove_ancillary_from_faction() on an idle pool item is safe
---     when it is called from a campaign tick (not from the click callback);
---   * once the model has processed the removal (0.5s later), the faction
---     owns 0 of the key, and
---   * cm:force_add_ancillary(character, key, true, true) then really equips
---     the item (has_ancillary == true, owned == 1).
+-- Two kinds of key are handled, in this order.
 --
--- The same experiment also exposed the old free-slot bug: it counted only
--- the keys that were idle in the pool, so a character wearing one of those
--- items looked like it had an empty slot and the next item replaced the
--- previous one.
+-- 1. Keys nobody wears (single copies and all-idle duplicates).  These go
+--    through the remove -> add -> refill chain of v1.27 - v1.56.1, unchanged:
+--    one-shot cm:callback()s 0.5s apart, the first purge issued straight from
+--    the click / turn handler.
 --
--- This version keeps the remove/add sequence and counts the character's
--- worn items over AERA_ALL_KEYS_BY_CATEGORY (every key of that category,
--- not only the pool keys), so a filled slot is never reused.
+-- 2. Keys somebody already wears and that still have an idle copy.  The script
+--    API cannot move one copy (force_add_ancillary always creates a new
+--    instance, force_remove_ancillary_from_faction removes every copy), so the
+--    key is rebuilt: purge the faction, hand the worn copies back to the
+--    characters that wore them, give the idle copies to new targets, put the
+--    rest back into the pool.  Vanilla does the same for the Sisters of
+--    Twilight forge (wh2_dlc16_wef_sisters_forge.lua:104-136) and for the
+--    Sword of Khaine (wh2_dlc10_sword_of_khaine.lua:280-330).
 --
--- One item is processed per 1.5s.  Nothing here calls CCO.
+--    This path always runs, after every key of the first kind is done, and
+--    every timer of it writes "EQUIP timer set / fired" lines.  It was tried
+--    as the only path in v1.57.0 - v1.59.0 and the step after the purge never
+--    arrived in three of those builds (v1.58.0 got there and crashed inside
+--    the engine instead).  v1.60.0 put it behind the first path and found a
+--    gate of its own that skipped every key (can_equip_ancillary is false for
+--    a character that already wears the key); with that gate removed the path
+--    ran through in the v1.60.1 test: purge, hand-back, give, count intact.
+--    If a step is ever lost the key is neither in the pool nor on a character
+--    until the next run, so the watchdog clears the guard after 120s.
+--
+-- Every step runs inside pcall and an error is written to the trace file.
 
 local aera_equip_running = false;
 local aera_equip_queue = nil;
+local aera_equip_rebuild_queue = nil;
 local aera_equip_agents = nil;
 local aera_equip_faction = nil;
 local aera_equip_worn_cache = nil;
 local aera_equip_done = 0;
+local aera_equip_restored = 0;
 local aera_equip_failed = 0;
 local aera_equip_skipped = 0;
 local aera_equip_next;   -- forward declaration
+local aera_equip_rebuild_next;   -- forward declaration
+local aera_equip_rebuild_give;   -- forward declaration
+local aera_equip_rebuild_finalize;   -- forward declaration
+
+local AERA_EQUIP_STEP_DELAY = 0.5;   -- model seconds between two steps
 
 local function aera_equip_character_ok(character)
 	if character == nil then
@@ -2017,19 +2065,30 @@ local function aera_equip_refill(key, target_owned)
 		.. "/" .. tostring(target_owned));
 end;
 
-local function aera_equip_finish()
-	aera_out("EQUIP finished: " .. tostring(aera_equip_done) .. " equipped, "
-		.. tostring(aera_equip_failed) .. " failed, "
-		.. tostring(aera_equip_skipped) .. " left in the pool");
-
+-- Drop the state of a run that is over, or that was stopped.
+local function aera_equip_abort()
 	aera_equip_running = false;
 	aera_equip_queue = nil;
+	aera_equip_rebuild_queue = nil;
 	aera_equip_agents = nil;
 	aera_equip_faction = nil;
 	aera_equip_worn_cache = nil;
 	AERA_OWNED_KEYS_BY_CATEGORY = nil;
 	AERA_OWNED_COUNT = nil;
 end;
+
+local function aera_equip_finish()
+	aera_out("EQUIP finished: " .. tostring(aera_equip_done) .. " equipped, "
+		.. tostring(aera_equip_restored) .. " handed back to their wearer, "
+		.. tostring(aera_equip_failed) .. " failed, "
+		.. tostring(aera_equip_skipped) .. " left in the pool");
+
+	aera_equip_abort();
+end;
+
+----------------------------------------------------------------------
+-- path 1: keys nobody wears (v1.56.1, unchanged)
+----------------------------------------------------------------------
 
 local function aera_equip_add(item, agent, attempt)
 	local key = item.key;
@@ -2177,7 +2236,12 @@ aera_equip_next = function()
 
 	local item = table.remove(aera_equip_queue, 1);
 	if item == nil then
-		aera_equip_finish();
+		-- v1.60.0: the keys with a worn copy come next
+		if aera_equip_rebuild_queue ~= nil and #aera_equip_rebuild_queue > 0 then
+			aera_equip_rebuild_next();
+		else
+			aera_equip_finish();
+		end;
 		return;
 	end;
 
@@ -2196,6 +2260,405 @@ aera_equip_next = function()
 
 	aera_equip_remove(item, target);
 end;
+
+----------------------------------------------------------------------
+-- path 2: keys somebody wears and that still have an idle copy
+----------------------------------------------------------------------
+
+-- One step, with its errors written to the trace file.
+local function aera_equip_run(name, fn)
+	local ok, err = pcall(fn);
+	if not ok then
+		aera_out("EQUIP ERROR in " .. tostring(name) .. ": " .. tostring(err));
+		aera_out("EQUIP run stopped; the remaining items stay in the pool");
+		aera_equip_abort();
+	end;
+end;
+
+-- The next step of the rebuild path, from its own model callback.  Both the
+-- registration and the call are logged, so a step that never arrives can be
+-- told apart from a step that arrived and did nothing.
+local function aera_equip_after(delay, name, fn)
+	cm:callback(function()
+		aera_out("EQUIP timer fired: " .. tostring(name));
+
+		if not aera_equip_running then
+			return;
+		end;
+
+		aera_equip_run(name, fn);
+	end, delay);
+
+	aera_out("EQUIP timer set: " .. tostring(name));
+end;
+
+-- A wearer that must not be disturbed.  Vanilla's own "give it back" code
+-- refuses to hand an item back to a wounded character, and a character in
+-- limbo or dead cannot be relied on to take it again.
+local function aera_equip_wearer_unavailable(character)
+	local unavailable = false;
+
+	pcall(function()
+		if character:is_wounded() == true then
+			unavailable = true;
+		end;
+	end);
+
+	if not unavailable then
+		pcall(function()
+			if character:is_in_limbo() == true then
+				unavailable = true;
+			end;
+		end);
+	end;
+
+	if not unavailable then
+		pcall(function()
+			if character:is_alive() == false then
+				unavailable = true;
+			end;
+		end);
+	end;
+
+	return unavailable;
+end;
+
+-- How many characters of the faction wear the key right now?  nil when the
+-- character list cannot be read.
+local function aera_equip_wearer_count(key)
+	local list = nil;
+	pcall(function()
+		list = aera_equip_faction:character_list();
+	end);
+
+	if not aera_is_valid_interface(list) then
+		return nil;
+	end;
+
+	local n = 0;
+	pcall(function()
+		n = list:num_items();
+	end);
+
+	local count = 0;
+
+	for i = 0, n - 1 do
+		local character = list:item_at(i);
+
+		if aera_is_valid_interface(character) then
+			local ok_has, has = pcall(function()
+				return character:has_ancillary(key);
+			end);
+
+			if ok_has and has == true then
+				count = count + 1;
+			end;
+		end;
+	end;
+
+	return count;
+end;
+
+-- Up to `wanted` targets for one key: agents (lords optional) that do not
+-- wear the key, may equip it and still have a free slot of its category.
+local function aera_equip_pick_targets(item, wanted)
+	local picked = {};
+
+	if item.category == nil or wanted <= 0 then
+		return picked;
+	end;
+
+	for j = 1, #aera_equip_agents do
+		if #picked >= wanted then
+			break;
+		end;
+
+		local agent = aera_equip_agents[j];
+
+		local ok_has, has = pcall(function()
+			return agent.character:has_ancillary(item.key);
+		end);
+
+		if not (ok_has and has == true) and aera_can_equip(agent.character, item.key) then
+			local used = aera_equip_worn_count(agent, item.category);
+			if used < aera_slot_count(item.category) then
+				picked[#picked + 1] = agent;
+			end;
+		end;
+	end;
+
+	return picked;
+end;
+
+-- Step 1 of a rebuild: take every copy out of the faction.  The purge removes
+-- the worn copies as well, so it only runs after the wearers captured by the
+-- scan have been read again and still are the wearers.
+local function aera_equip_rebuild_purge(item)
+	local key = item.key;
+	local expected = tonumber(item.owned) or 1;
+	local before = aera_owned(aera_equip_faction, key);
+
+	local function skip(reason)
+		aera_out("EQUIP skip " .. key .. ": " .. tostring(reason));
+		aera_equip_skipped = aera_equip_skipped + 1;
+		aera_equip_after(AERA_EQUIP_STEP_DELAY, "next", aera_equip_next);
+	end;
+
+	if before ~= expected then
+		skip("owned changed from expected " .. tostring(expected)
+			.. " to " .. tostring(before));
+		return;
+	end;
+
+	if item.wearers_complete ~= true then
+		skip("a wearer could not be addressed, the key cannot be rebuilt");
+		return;
+	end;
+
+	for i = 1, #item.wearers do
+		local entry = item.wearers[i];
+		local cqi = entry.cqi;
+		local wearer = entry.character;
+
+		if not aera_equip_character_ok(wearer) then
+			skip("wearer cqi " .. tostring(cqi) .. " is gone, not touching the key");
+			return;
+		end;
+
+		local ok_has, has = pcall(function()
+			return wearer:has_ancillary(key);
+		end);
+
+		if not (ok_has and has == true) then
+			skip("wearer cqi " .. tostring(cqi) .. " no longer wears it");
+			return;
+		end;
+
+		if aera_equip_wearer_unavailable(wearer) then
+			skip("wearer cqi " .. tostring(cqi)
+				.. " is wounded, in limbo or dead, not touching the key");
+			return;
+		end;
+
+		-- v1.60.1: this used to be a gate and it must not be one.  A
+		-- character that already wears the key answers false to
+		-- can_equip_ancillary, so every rebuild key was skipped before its
+		-- purge (v1.60.0 test: "wearer cqi 50 could not be given the item
+		-- back").  The copy is handed back with a forced equip, and a failed
+		-- hand-back puts the copy into the pool (EQUIP WARNING below).
+		if not aera_can_equip(wearer, key) then
+			aera_out("EQUIP wearer cqi " .. tostring(cqi)
+				.. ": can_equip_ancillary is false, the copy is handed back with a forced equip");
+		end;
+	end;
+
+	local wearers_now = aera_equip_wearer_count(key);
+	if wearers_now == nil or wearers_now ~= #item.wearers then
+		skip("the set of wearers changed (" .. tostring(wearers_now) .. " now, "
+			.. tostring(#item.wearers) .. " at the scan)");
+		return;
+	end;
+
+	aera_out("EQUIP purge " .. key .. ": owned=" .. tostring(before)
+		.. ", wearers=" .. tostring(#item.wearers)
+		.. ", new targets=" .. tostring(item.target_count));
+
+	local ok, err = pcall(function()
+		cm:force_remove_ancillary_from_faction(aera_equip_faction, key);
+	end);
+
+	aera_out("EQUIP purge -> ok=" .. tostring(ok) .. " err=" .. tostring(err)
+		.. " owned=" .. tostring(aera_owned(aera_equip_faction, key)));
+
+	aera_equip_after(AERA_EQUIP_STEP_DELAY, "give", function()
+		aera_equip_rebuild_give(item, 1, 1);
+	end);
+end;
+
+-- Steps 2..n of a rebuild: hand the copies back, one recipient per step.  The
+-- wearers come first (they must end up with what they had), then the new
+-- targets.  `attempt` counts the retries while the model catches up with the
+-- previous command.
+aera_equip_rebuild_give = function(item, step, attempt)
+	local key = item.key;
+	local recipient = item.recipients[step];
+
+	if recipient == nil then
+		aera_equip_rebuild_finalize(item);
+		return;
+	end;
+
+	-- the model has to have processed the previous command
+	local owned = aera_owned(aera_equip_faction, key);
+
+	if owned ~= item.given then
+		if attempt < 5 then
+			aera_out("EQUIP wait " .. tostring(attempt) .. ": owned=" .. tostring(owned)
+				.. ", expected " .. tostring(item.given) .. " of " .. key);
+			aera_equip_after(AERA_EQUIP_STEP_DELAY, "give", function()
+				aera_equip_rebuild_give(item, step, attempt + 1);
+			end);
+			return;
+		end;
+
+		aera_out("EQUIP give aborted at step " .. tostring(step) .. " of " .. key
+			.. ": owned=" .. tostring(owned) .. ", expected " .. tostring(item.given));
+		aera_equip_rebuild_finalize(item);
+		return;
+	end;
+
+	if recipient.kind == "give" then
+		-- the target may have received something while the run waited
+		local used = aera_equip_worn_count(recipient.agent, item.category);
+		if used >= aera_slot_count(item.category) then
+			aera_out("EQUIP give skipped for cqi " .. tostring(recipient.cqi)
+				.. ": the " .. tostring(item.category) .. " slot was filled while waiting");
+			aera_equip_skipped = aera_equip_skipped + 1;
+			aera_equip_after(AERA_EQUIP_STEP_DELAY, "give", function()
+				aera_equip_rebuild_give(item, step + 1, 1);
+			end);
+			return;
+		end;
+	end;
+
+	local character = recipient.character;
+
+	if not aera_equip_character_ok(character) then
+		aera_out("EQUIP " .. recipient.kind
+			.. " aborted: no valid character interface for cqi " .. tostring(recipient.cqi));
+		aera_equip_failed = aera_equip_failed + 1;
+		aera_equip_after(AERA_EQUIP_STEP_DELAY, "give", function()
+			aera_equip_rebuild_give(item, step + 1, 1);
+		end);
+		return;
+	end;
+
+	aera_out("EQUIP " .. recipient.kind .. " cqi " .. tostring(recipient.cqi) .. ": " .. key
+		.. " (step " .. tostring(step) .. "/" .. tostring(#item.recipients)
+		.. ", attempt " .. tostring(attempt) .. ")");
+
+	local ok, err = pcall(function()
+		cm:force_add_ancillary(character, key, true, true);
+	end);
+
+	-- its own line: when the engine dies inside the command, the last line of
+	-- the log is the call it died in
+	aera_out("EQUIP " .. recipient.kind .. " add -> ok=" .. tostring(ok)
+		.. " err=" .. tostring(err));
+
+	local wears = false;
+	pcall(function()
+		wears = (character:has_ancillary(key) == true);
+	end);
+
+	local owned_after = aera_owned(aera_equip_faction, key);
+
+	aera_out("EQUIP " .. recipient.kind .. " -> wears=" .. tostring(wears)
+		.. " owned=" .. tostring(owned_after));
+
+	if wears then
+		item.given = item.given + 1;
+
+		if recipient.kind == "give" then
+			aera_equip_done = aera_equip_done + 1;
+			aera_equip_bump_worn(recipient.agent, item.category);
+		else
+			aera_equip_restored = aera_equip_restored + 1;
+		end;
+	else
+		aera_equip_failed = aera_equip_failed + 1;
+
+		if recipient.kind == "rewear" then
+			aera_out("EQUIP WARNING: cqi " .. tostring(recipient.cqi) .. " did not get "
+				.. key .. " back; the copy goes to the pool instead");
+		end;
+	end;
+
+	aera_equip_after(AERA_EQUIP_STEP_DELAY, "give", function()
+		aera_equip_rebuild_give(item, step + 1, 1);
+	end);
+end;
+
+-- Last step of a rebuild: the faction must own exactly what it owned before
+-- the purge.  Every copy that did not reach a character goes back into the
+-- pool.
+aera_equip_rebuild_finalize = function(item)
+	local key = item.key;
+	local total = tonumber(item.owned) or 1;
+	local owned = aera_owned(aera_equip_faction, key);
+
+	if owned == nil then
+		aera_out("EQUIP finalize " .. key .. ": cannot read the owned count");
+	elseif owned < total then
+		aera_out("EQUIP finalize " .. key .. ": owned=" .. tostring(owned)
+			.. "/" .. tostring(total) .. ", the missing copy(ies) go back to the pool");
+		aera_equip_refill(key, total);
+	elseif owned > total then
+		aera_out("EQUIP finalize " .. key .. ": owned=" .. tostring(owned)
+			.. " is above the original " .. tostring(total));
+	else
+		aera_out("EQUIP finalize " .. key .. ": owned=" .. tostring(owned)
+			.. "/" .. tostring(total));
+	end;
+
+	aera_equip_after(AERA_EQUIP_STEP_DELAY, "next", aera_equip_next);
+end;
+
+-- Take the next rebuild key out of its queue, choose the targets and purge it.
+aera_equip_rebuild_next = function()
+	if not aera_equip_running or aera_equip_rebuild_queue == nil then
+		return;
+	end;
+
+	local item = table.remove(aera_equip_rebuild_queue, 1);
+	if item == nil then
+		aera_equip_finish();
+		return;
+	end;
+
+	item.wearers = item.wearers or {};
+
+	aera_out("EQUIP rebuild item " .. item.key .. " (" .. tostring(item.category)
+		.. ", owned " .. tostring(item.owned)
+		.. ", worn " .. tostring(#item.wearers)
+		.. ", idle " .. tostring(item.idle) .. ")");
+
+	-- one new target per idle copy
+	local targets = aera_equip_pick_targets(item, tonumber(item.idle) or 0);
+
+	if #targets == 0 then
+		aera_out("EQUIP no free target for " .. item.key .. ", leaving it in the pool");
+		aera_equip_skipped = aera_equip_skipped + 1;
+		aera_equip_after(AERA_EQUIP_STEP_DELAY, "next", aera_equip_next);
+		return;
+	end;
+
+	item.recipients = {};
+	item.given = 0;
+	item.target_count = #targets;
+
+	-- the wearers first: they must end up with what they had
+	for i = 1, #item.wearers do
+		item.recipients[#item.recipients + 1] = {
+			kind      = "rewear",
+			cqi       = item.wearers[i].cqi,
+			character = item.wearers[i].character,
+		};
+	end;
+
+	for i = 1, #targets do
+		item.recipients[#item.recipients + 1] = {
+			kind      = "give",
+			cqi       = targets[i].cqi,
+			agent     = targets[i],
+			character = targets[i].character,
+		};
+	end;
+
+	aera_equip_rebuild_purge(item);
+end;
+
+----------------------------------------------------------------------
 
 local function aera_equip_all(retried_lords)
 	-- Refresh the MCT debug switch before anything can log.
@@ -2241,20 +2704,51 @@ local function aera_equip_all(retried_lords)
 
 	local items = aera_collect_idle(faction);
 	local queue = {};
+	local rebuild_queue = {};
 	local duplicates_queued = 0;
+	local rebuild_queued = 0;
 	local worn_skipped = 0;
 	local partial_skipped = 0;
 	local too_many_skipped = 0;
 	local duplicate_examples = {};
+	local rebuild_examples = {};
 	local partial_examples = {};
 	local worn_examples = {};
 
 	for i = 1, #items do
 		local item = items[i];
 		local owned = aera_owned(faction, item.key);
+		local wearers = item.wearers or {};
 
 		if owned == nil or owned <= 0 then
 			-- the item disappeared between the scan and the queue build
+		elseif owned > AERA_MAX_DUPLICATES then
+			too_many_skipped = too_many_skipped + 1;
+			if #duplicate_examples < 8 then
+				duplicate_examples[#duplicate_examples + 1] =
+					item.key .. "(owned=" .. tostring(owned) .. ")";
+			end;
+		elseif #wearers > 0 then
+			-- v1.60.0: somebody wears this key and an idle copy is left.
+			-- It is rebuilt after the keys nobody wears are done.
+			if item.wearers_complete ~= true then
+				partial_skipped = partial_skipped + 1;
+				if #partial_examples < 8 then
+					partial_examples[#partial_examples + 1] =
+						item.key .. "(owned=" .. tostring(owned)
+						.. ", idle=" .. tostring(item.idle) .. ")";
+				end;
+			else
+				item.owned = owned;
+				rebuild_queue[#rebuild_queue + 1] = item;
+				rebuild_queued = rebuild_queued + 1;
+				if #rebuild_examples < 8 then
+					rebuild_examples[#rebuild_examples + 1] =
+						item.key .. "(owned=" .. tostring(owned)
+						.. ", worn=" .. tostring(#wearers)
+						.. ", idle=" .. tostring(item.idle) .. ")";
+				end;
+			end;
 		elseif aera_equip_any_target_wears(item.key, agents) then
 			worn_skipped = worn_skipped + 1;
 			if #worn_examples < 8 then
@@ -2274,12 +2768,6 @@ local function aera_equip_all(retried_lords)
 					partial_examples[#partial_examples + 1] =
 						item.key .. "(owned=" .. tostring(owned)
 						.. ", idle=" .. tostring(item.idle) .. ")";
-				end;
-			elseif owned > AERA_MAX_DUPLICATES then
-				too_many_skipped = too_many_skipped + 1;
-				if #duplicate_examples < 8 then
-					duplicate_examples[#duplicate_examples + 1] =
-						item.key .. "(owned=" .. tostring(owned) .. ")";
 				end;
 			else
 				item.owned = owned;
@@ -2308,6 +2796,7 @@ local function aera_equip_all(retried_lords)
 	aera_out("EQUIP scan: " .. tostring(#agents) .. " target(s), "
 		.. tostring(#queue) .. " item(s), idle=" .. tostring(#items)
 		.. ", dup-queued=" .. tostring(duplicates_queued)
+		.. ", rebuild-queued=" .. tostring(rebuild_queued)
 		.. ", partial=" .. tostring(partial_skipped)
 		.. ", too-many=" .. tostring(too_many_skipped)
 		.. ", target-worn=" .. tostring(worn_skipped)
@@ -2325,12 +2814,16 @@ local function aera_equip_all(retried_lords)
 		aera_out("EQUIP duplicate keys over the cap: "
 			.. table.concat(duplicate_examples, ", "));
 	end;
+	if #rebuild_examples > 0 then
+		aera_out("EQUIP duplicate keys with a worn copy (rebuilt): "
+			.. table.concat(rebuild_examples, ", "));
+	end;
 	if #not_droppable_examples > 0 then
 		aera_out("EQUIP owned keys outside the droppable cache: "
 			.. table.concat(not_droppable_examples, ", "));
 	end;
 
-	if #queue == 0 then
+	if #queue == 0 and #rebuild_queue == 0 then
 		aera_out("EQUIP aborted: no eligible item");
 		return;
 	end;
@@ -2339,8 +2832,10 @@ local function aera_equip_all(retried_lords)
 	aera_equip_faction = faction;
 	aera_equip_agents = agents;
 	aera_equip_queue = queue;
+	aera_equip_rebuild_queue = rebuild_queue;
 	aera_equip_worn_cache = {};
 	aera_equip_done = 0;
+	aera_equip_restored = 0;
 	aera_equip_failed = 0;
 	aera_equip_skipped = 0;
 
@@ -2349,17 +2844,12 @@ local function aera_equip_all(retried_lords)
 	cm:callback(function()
 		if aera_equip_running then
 			aera_out("EQUIP watchdog: the run did not finish in 120s, clearing the guard");
-			aera_equip_running = false;
-			aera_equip_queue = nil;
-			aera_equip_agents = nil;
-			aera_equip_faction = nil;
-			aera_equip_worn_cache = nil;
-			AERA_OWNED_KEYS_BY_CATEGORY = nil;
-			AERA_OWNED_COUNT = nil;
+			aera_equip_abort();
 		end;
 	end, 120);
 
 	aera_out("EQUIP start: " .. tostring(#queue) .. " item(s), "
+		.. tostring(#rebuild_queue) .. " to rebuild, "
 		.. tostring(#agents) .. " target(s), include_lords="
 		.. tostring(include_lords));
 

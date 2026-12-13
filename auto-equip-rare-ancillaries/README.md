@@ -13,9 +13,10 @@
 1. 取本派系**所有空闲的蓝色（稀有）装备**（即背包池里、没有被任何角色装备的 `rare` 装备）；
 2. 只把它们装到**已拥有「长生久视」（immortal）的事务官**身上；
 3. 加**远程 / 射程 / 弹药**类加成的装备，不会给**近战事务官**；
-4. 逐件检查该事务官能否装备（类别限制、槽位是否已满），装不上就换下一个事务官。
+4. 逐件检查该事务官能否装备（类别限制、槽位是否已满），装不上就换下一个事务官；
+5. **同名装备**（派系里有多件、其中一件已经被某个角色戴着）也会处理：空闲的那几件照样分出去，详见下面「同名装备」一节。
 
-## 三条硬性规则
+## 规则
 
 ### 1. 只要长生久视的事务官
 
@@ -41,12 +42,32 @@
 
 数量是这样得到的：对候选 key 逐个调 `character:has_ancillary(key)`，累加出该角色每个类别已有几件，再与槽位数比较（v1.7.0 起不再读 `CcoCampaignCharacter.AncillaryList`，那条路径在部分游戏版本上会把 CCO 求值器弄坏）。找不到空槽时装备会留在背包里；开启调试后日志里计入 “kept back for lack of a free slot”。
 
+### 4. 同名装备：整组重建，不替换、不复制
+
+派系里有多件同名装备、其中一件已经被角色戴着时，空闲的那几件照样分配。这一条始终生效，没有开关（v1.61.0 起）。
+
+脚本 API 做不到“只移动空闲的那一件”：`force_add_ancillary` 永远新建一件，`force_remove_ancillary_from_faction` 会删光所有副本。所以做法是把这个 key 整组重建一遍：
+
+1. 记下现在戴着这个 key 的所有角色；
+2. 把这个 key 的所有副本从派系里删掉（包括戴在角色身上的）；
+3. 按第 1 步的名单，把副本原样装回给原来的角色；
+4. 再把空闲的那几件装给新的事务官；
+5. 没分出去的放回背包，最后核对总件数和重建前一致。
+
+结果和“真的移动了一件”一样：没有人被顶掉装备，也没有人多出装备。原版《暮光姐妹锻造》和 Mixu 的楚格巴用的也是这个套路。
+
+**实测记录（v1.60.1）**：一组「爪语者赠礼」（2 件，1 件戴在 cqi 50、1 件空闲）和一组「黑曜石护符」（2 件，1 件戴在 cqi 51、1 件空闲）。两组都是清理到 0 → 原穿戴者装回（`wears=true`）→ 空闲件装给新目标（cqi 3854 / cqi 4415，`wears=true`）→ `finalize owned=2/2`。0 条 ERROR / WARNING，没有崩溃转储。
+
+代价：第 2 步到第 3 步之间的几秒钟里，原角色身上暂时没有这件装备；这段时间崩溃或强退会丢装备（单件装备的流程本来就有同样的窗口）。重建出来的实例 ID 会变，界面上的“新物品”高亮会重置。**流程卡住时这件装备既不在背包里也不在角色身上，这时不要存盘**，读档即可恢复；120 秒后看门狗会清掉运行标记，可以重新点。
+
+以下情况仍然跳过这一组：同名件数超过 10；穿戴者里有受伤、等待复活或已阵亡的角色；穿戴者无法通过 cqi 定位；没有能装它的空槽目标。
+
 ## 补充说明
 
 - 军旗类（`general` 类别）装备**不会**被处理，它们只能给部队。
 - **多人战役会自动跳过**：脚本直接改装备数据有同步风险，因此只在单人战役中执行。
 - 只在**本地玩家派系**下工作。
-- 装备动作走的是**角色面板自己用的那套 UI 上下文命令**（`CcoCampaignAncillary.EquipToCharacter`），不再调用任何 `cm:` 写命令；装备后用 `character:has_ancillary(key)` 确认真的戴上了。
+- 装备动作只用 `cm:` 写命令（`force_remove_ancillary_from_faction` + `force_add_ancillary` + `add_ancillary_to_faction`），每一步之间隔 0.5 秒；装备后用 `character:has_ancillary(key)` 确认真的戴上了。
 
 ## 配置（Mod Configuration Tool / MCT）
 
@@ -75,23 +96,33 @@
   > 早期版本用 `cm:model():world():characters_owning_ancillary(key)` 数穿戴人数，实测数值不可信（某件池子里只有 1 件的装备会报「5 人佩戴」），已弃用。
 - 事务官身上已占的槽位：对整个 category 里**派系实际拥有的** key 逐个调 `character:has_ancillary(key)`，累加出该角色这个 category 已有几件。只数背包候选会把「已经戴在身上、因此不在背包里」的那件漏掉，v1.27 就是这样在同一个槽位上把两件附魔来回替换的；而扫整个 category（几百个 key）在后期会很慢，所以每次运行先建一次 `owned index`，之后只扫派系拥有的那几十个 key。
 - 性能：一次点击的扫描量大致是「所有可掉落 key 的 `num_ancillaries_owned` + 已拥有 key × 角色数 + 每件待装物品 × 目标数 × 该 category 已拥有 key 数」。开启「输出运行 / 分配调试日志」后，日志会输出 `EQUIP scan: N target(s), M item(s), X ms`，以及 `owned index ... ms` 和 `scan done ... ms`，后期事务官多时可以直接看实际耗时。
-- 装备动作：分两个战役 tick 做，不能在同一次点击/同一个 tick 里连做。
+- 装备动作分两条路径，按顺序处理（v1.60.0 起）。
 
-  1. 点击后先 `cm:callback(..., 0)` 延迟到下一个战役 tick，再调 `cm:force_remove_ancillary_from_faction(faction, key)` 把池子里那件取走；
-  2. 等 0.5 秒确认 `faction:num_ancillaries_owned(key) == 0`，再调 `cm:force_add_ancillary(character, key, true, true)` 直接装到角色身上；
-  3. 如果第二步没戴上，或者移除的数量不对，用 `cm:add_ancillary_to_faction` 把缺少的副本补回原本的数量（不是只补 1 件）。
+  **路径一：没人戴的 key**（单件，或所有副本都空闲的同名件）。走 v1.27 – v1.56.1 验证过的 remove → add → refill 流程，这部分代码没有改动：点击（或回合开始）时直接清理第一件，之后每一步都是一次性的 `cm:callback`，比上一步晚 0.5 秒。
 
-  **同名多件**：`force_remove_ancillary_from_faction` 会把这个 key 的所有副本一起拿走，所以只有在该 key 的**所有副本都 idle**（没有任何角色戴着）时才处理——先全部移走、给角色装 1 件、再把 N-1 件补回池子；只要有一件已经戴在角色身上，就整组跳过，避免把别人身上的装备一起拿走。`N > 10` 也跳过。日志里对应 `dup-queued=`、`partial=`、`too-many=`。
+  1. `cm:force_remove_ancillary_from_faction(faction, key)` 把这个 key 的所有副本从派系里取走；
+  2. 0.5 秒后确认 `faction:num_ancillaries_owned(key) == 0`，`cm:force_add_ancillary(character, key, true, true)` 装到目标身上，用 `character:has_ancillary(key)` 确认；
+  3. 同名件把多出来的副本用 `cm:add_ancillary_to_faction` 补回池子；然后取下一件。
 
-  > 同名多件且已有一件被戴着时，**脚本 API 无法只移动空闲的那一件**（v1.38 - v1.54 实测）：
-  > `force_remove_ancillary_from_faction` 会删光所有副本；`force_add_ancillary` 不会消费空闲件，而是新建一件（`owned` 2→3）；CCO 的 `EquipToCharacter`、`RemoveAncillary`、`Salvage` 对空闲实例都是空操作。
-  > 因此 mod 不自动处理这种组合，也不会复制或扒下已装备的件；玩家需要手动从全局池把空闲的一件拖到另一个角色的装备槽。这是当前游戏 API 的硬限制。
+  **路径二：有人戴、且还有空闲副本的同名 key**。脚本 API 无法只移动空闲的那一件（v1.38 - v1.54 实测）——`force_remove_ancillary_from_faction` 会删光所有副本；`force_add_ancillary` 不会消费空闲件，而是新建一件（`owned` 2→3）；CCO 的 `EquipToCharacter`、`RemoveAncillary`、`Salvage` 对空闲实例都是空操作（面板拖拽在引擎里是命令队列命令 `CCQ_EQUIP_ANCILLARY_FROM_POOL`，脚本发不出来）。所以整组重建：
 
-  一次只处理一件、每件之间隔 0.5 秒。
+  1. 扫描时记下戴着这个 key 的角色；
+  2. 清理前再核对一遍件数和穿戴者，然后把所有副本从派系里取走（包括戴在角色身上的）；
+  3. 0.5 秒后对每个原穿戴者调 `cm:force_add_ancillary(character, key, true, true)` 原样装回，每装一个都确认；
+  4. 再对每个新目标做同样的事；
+  5. 核对 `num_ancillaries_owned(key)` 是否等于重建前的数量，少了的补回池子；然后取下一件。
 
-  > 关键：这两步不能放进 UI 点击回调，也不能在同一个 tick 里连做。v1.27 的实测日志证明，分开到两个 tick 后 `remove` 和 `add` 都返回 `ok=true`，`wears=true`、`owned=1`，物品确实从池子移到了角色身上。
+  路径二始终运行，排在路径一全部处理完之后。日志里对应 `rebuild-queued=`、`EQUIP rebuild item`、`EQUIP purge`、`EQUIP rewear`、`EQUIP give`、`EQUIP finalize`；`N > 10` 仍然跳过。路径二的每个定时器都会写 `EQUIP timer set: …` 和 `EQUIP timer fired: …`，卡住时能看出是定时器没到还是到了没执行。
 
-  > 踩过的坑：把 `CcoCampaignAncillary.EquipToCharacter` 当成普通脚本命令调（v1.2 - v1.26）会静默失败，并把整个 CCO 求值器弄坏；随后角色面板刷新时空指针崩溃（`0xc0000005`）。对池子里已有的 key 直接 `force_add_ancillary(..., true, true)` 不会崩，但会**新建一件**（`owned` +1），不是消费空闲件，所以同名多件不能这样处理。`force_remove_ancillary_from_faction` 会删光所有副本，也不能用来单独回收空闲件。
+  一次只处理一个 key、每一步之间隔 0.5 秒。
+
+  > 路径二的前身（v1.57.0 – v1.59.0）把它当成唯一路径：v1.57.0、v1.57.1、v1.59.0 都卡在清理之后的那一步；v1.58.0 改用重复的模型计时器后那一步执行了，但游戏在引擎内部崩溃（`0xC0000005`）。v1.60.0 把它排在路径一之后，发现它自己的一道检查把每一组都拦在了清理之前（已戴着该装备的角色，引擎的 `can_equip_ancillary` 本来就返回 false）。去掉这道检查后，v1.60.1 实测走通（见上文「实测记录」）。
+
+  > 暂停：模型计时器在战役暂停时不走（`timer_manager.html`：“Model updates are also stopped when the game is paused”）。路径一的第一件是在点击时直接清理的，暂停时点按钮会把这件装备从背包取出、停在半路，取消暂停后才会装上；之后每一步都在回调里，暂停时只会停住。任何一步出错都会写进调试日志（`EQUIP ERROR in …`）。
+
+  > 关键：这些步骤不能放进 UI 点击回调，也不能在同一个 tick 里连做。v1.27 的实测日志证明，分开到两个 tick 后 `remove` 和 `add` 都返回 `ok=true`，`wears=true`、`owned=1`，物品确实从池子移到了角色身上。
+
+  > 踩过的坑：把 `CcoCampaignAncillary.EquipToCharacter` 当成普通脚本命令调（v1.2 - v1.26）会静默失败，并把整个 CCO 求值器弄坏；随后角色面板刷新时空指针崩溃（`0xc0000005`）。对池子里已有的 key 直接 `force_add_ancillary(..., true, true)` 不会崩，但会**新建一件**（`owned` +1），不是消费空闲件。`force_remove_ancillary_from_faction` 会删光所有副本，也不能用来单独回收空闲件。
 
 
 ## UI 与其他 Mod 的兼容
@@ -129,9 +160,9 @@ python tools/build_pack.py src dist/AutoEquipRareAncillaries.pack
 **发布更新流程**（工坊下载目录是唯一真源）：
 
 1. 构建到 `dist/AutoEquipRareAncillaries.pack`；
-2. 覆盖到工坊下载目录：`<Steam 库>\steamapps\workshop\content\1142710\3821299822\AutoEquipRareAncillaries.pack`；
+2. 覆盖到工坊下载目录：`<Steam 库>\steamapps\workshop\content\1142710\3821299822\AutoEquipRareAncillaries.pack`；仓库里有一键脚本，会先等游戏退出，再备份旧包、覆盖并用 SHA-256 校验：`python ..\wh3-modding\scripts\install_on_exit.py -m auto-equip-rare-ancillaries`；
 3. 启动器里对该 Mod 点「更新」，上传到创意工坊；
-4. 进游戏后在 `lua_mod_log.txt` 确认出现 `[auto_equip_rare_ancillaries] v1.15.0 loaded`。
+4. 进游戏后在 `lua_mod_log.txt` 确认出现 `[auto_equip_rare_ancillaries] v1.61.0 loaded`。
 
 > 工坊目录由 Steam 托管：校验文件完整性 / 取消再订阅 / 重新下载都会把它还原成旧版本，请始终保留 `dist\` 里的构建产物，随时能重新覆盖。
 

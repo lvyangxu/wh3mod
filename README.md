@@ -6,7 +6,7 @@
 
 | 目录 | Mod | 版本 |
 | --- | --- | --- |
-| [auto-equip-rare-ancillaries](auto-equip-rare-ancillaries/) | **一键装备蓝色装备**（AutoEquipRareAncillaries）：每个回合开始时，把派系背包里所有空闲的稀有（蓝）装备自动装给已拥有「长生久视」的事务官；也可在 MCT 里开启手动按钮随时点一次 | 1.56.1 |
+| [auto-equip-rare-ancillaries](auto-equip-rare-ancillaries/) | **一键装备蓝色装备**（AutoEquipRareAncillaries）：每个回合开始时，把派系背包里所有空闲的稀有（蓝）装备自动装给已拥有「长生久视」的事务官；同名装备也能分配；也可在 MCT 里开启手动按钮随时点一次 | 1.61.0 |
 | [hero-auto-skill](hero-auto-skill/) | **事务官 / 领主自动分配技能点**（AutoSkillPointsForAgents）：事务官被招募、召唤或伤愈回到地图时，自动勾选技能树左上角的「自动分配技能点数」；领主需在 MCT 里单独开启 | 1.4.1 |
 | [borrow-ally-agents](borrow-ally-agents/) | **借调盟友事务官**（BorrowAllyAgents）：选中盟友军队后，事务官卡牌上会出现「借调」按钮，花忠诚点数把该事务官转到自己派系，保留单位、坐骑、立绘、技能与装备 | 1.6.0 |
 
