@@ -85,7 +85,27 @@ common.call_context_command("CcoCampaignCharacter", cqi, "AutoManagementContext.
 3. Verify: `python scripts/read_pack.py <out.pack>` and compare extracted bytes with source.
 4. Install: copy the `.pack` (and same-named `.png`) to the target folder — game `data\`
    for local testing, or the workshop download folder for a published mod.
+   - **Standing instruction (2026-12-13, user): for the mods in this repo the assistant
+     does this itself**, right after building — do not stop at "here is the pack,
+     copy it yourself", and do not wait to be told that the game is closed. Start
+     `scripts/install_on_exit.py` as a **background job** and report the result when it
+     finishes:
+
+     ```
+     python wh3-modding/scripts/install_on_exit.py -m <mod directory>
+     ```
+
+     It blocks while `Warhammer3.exe` is running (default timeout 4 hours), then backs
+     the installed pack up to `<mod>/tools/_ws_backup_v<version>.pack`, copies
+     `dist/<Pack>.pack` over the workshop download and verifies the copy with SHA-256.
+     With the game already closed it installs at once; a second run is a no-op. A
+     `.ps1` version does not work on this machine (script execution is disabled), so
+     the script is Python. Uploading through the launcher ("Update") is not part of
+     this step.
 5. Test and check `lua_mod_log.txt` for `Executing mod function <name>()`.
+   - For a rebuilt workshop pack, the mod's own log must print the **new** version string
+     (e.g. `[auto_equip_rare_ancillaries] v1.61.0 loaded`). If it still prints the old
+     one, the game is loading a stale pack — see the checklist below.
 
 ## Debugging workflow (published vs local)
 
@@ -172,4 +192,4 @@ Before uploading, prepare a `workshop/` folder next to `src/` and `dist/`:
 ## Additional resources
 
 - PFH5 pack binary format details: [reference-pack-format.md](reference-pack-format.md)
-- Scripts: `scripts/build_pack.py` (build), `scripts/read_pack.py` (parse/verify)
+- Scripts: `scripts/build_pack.py` (build), `scripts/read_pack.py` (parse/verify), `scripts/install_on_exit.py` (wait for the game to exit, then install `dist/*.pack` into the workshop folder)
